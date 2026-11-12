@@ -37,10 +37,10 @@
 //! always be structured as
 //!
 //! ```text
-//! t_msghdr
-//! TA_DST
-//! TA_GENMASK
-//! TA_AUTHOR
+//! rt_msghdr
+//! RTA_DST
+//! RTA_GENMASK
+//! RTA_AUTHOR
 //! ```
 //!
 
@@ -52,7 +52,7 @@ use crate::{
         RTA_BRD, RTA_DELAY, RTA_DST, RTA_GATEWAY, RTA_GENMASK, RTA_IFA,
         RTA_IFP, RTA_NETMASK, RTA_SRC,
     },
-    IpNet,
+    AddressFamily, IpNet,
 };
 use std::mem::{size_of, MaybeUninit};
 use std::os::raw::{c_char, c_int};
@@ -119,6 +119,7 @@ pub struct Route {
     pub mask: u32,
     pub gw: IpAddr,
     pub ifx: Option<String>,
+    pub src: Option<IpAddr>,
 }
 
 #[derive(Default, Debug)]
@@ -332,10 +333,8 @@ pub fn get_route(
         .ok_or(Error::SystemError("missing destination".into()))?;
     let mask = msg.mask.ok_or(Error::SystemError("missing mask".into()))?;
     let gw = msg.gw.ok_or(Error::SystemError("missing gateway".into()))?;
-    let ifx = match msg.ifp {
-        Some(ifp) => Some(ifp.name),
-        None => None,
-    };
+    let ifx = msg.ifp.map(|ifp| ifp.name);
+    let src = msg.src.map(|sockaddr| sockaddr.ip());
 
     Ok(Route {
         dest: dest.ip(),
@@ -345,6 +344,7 @@ pub fn get_route(
         },
         gw: gw.ip(),
         ifx,
+        src,
     })
 }
 
@@ -506,6 +506,12 @@ pub fn get_routes_filtered(filter: RouteFilter) -> Result<Vec<Route>, Error> {
                 for e in entries::<mib2_ipRouteEntry_t>(data, v4_size)?
                     .filter(|e| filter.matches(e.re_ire_type))
                 {
+                    let src_ip = Ipv4Addr::from(e.re_src_addr.to_ne_bytes());
+                    let src = if src_ip.is_unspecified() {
+                        None
+                    } else {
+                        Some(IpAddr::V4(src_ip))
+                    };
                     result.push(Route {
                         dest: Ipv4Addr::from(e.ipRouteDest.to_ne_bytes())
                             .into(),
@@ -513,6 +519,7 @@ pub fn get_routes_filtered(filter: RouteFilter) -> Result<Vec<Route>, Error> {
                         gw: Ipv4Addr::from(e.ipRouteNextHop.to_ne_bytes())
                             .into(),
                         ifx: octet_str(&e.ipRouteIfIndex),
+                        src,
                     });
                 }
             }
@@ -520,11 +527,18 @@ pub fn get_routes_filtered(filter: RouteFilter) -> Result<Vec<Route>, Error> {
                 for e in entries::<mib2_ipv6RouteEntry_t>(data, v6_size)?
                     .filter(|e| filter.matches(e.re_ire_type))
                 {
+                    let src_ip = Ipv6Addr::from(e.re_src_addr);
+                    let src = if src_ip.is_unspecified() {
+                        None
+                    } else {
+                        Some(IpAddr::V6(src_ip))
+                    };
                     result.push(Route {
                         dest: Ipv6Addr::from(e.ipv6RouteDest).into(),
                         mask: e.ipv6RoutePfxLength as u32,
                         gw: Ipv6Addr::from(e.ipv6RouteNextHop).into(),
                         ifx: octet_str(&e.ipv6RouteIfIndex),
+                        src,
                     });
                 }
             }
@@ -570,69 +584,91 @@ fn octet_str(o: &Octet_t) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-pub fn add_route(
-    destination: IpNet,
-    gateway: IpAddr,
+pub fn add_route<A: AddressFamily>(
+    destination: A::Net,
+    gateway: A::Addr,
     interface: Option<String>,
+    source: Option<A::Addr>,
 ) -> Result<(), Error> {
-    mod_route(destination, gateway, interface, sys::RTM_ADD as u8)
+    mod_route::<A>(destination, gateway, interface, source, sys::RTM_ADD as u8)
 }
 
-pub fn ensure_route_present(
-    destination: IpNet,
-    gateway: IpAddr,
+pub fn ensure_route_present<A: AddressFamily>(
+    destination: A::Net,
+    gateway: A::Addr,
     interface: Option<String>,
+    source: Option<A::Addr>,
 ) -> Result<(), Error> {
-    match add_route(destination, gateway, interface) {
-        Err(Error::IoError(e)) => {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                Ok(())
-            } else {
-                Err(Error::IoError(e))
-            }
-        }
-        result => result,
+    // The routing socket has no upsert, so we have to make our own.
+    // First, attempt to change the route. If it's missing, then try to add it.
+    match mod_route::<A>(
+        destination,
+        gateway,
+        interface.clone(),
+        source,
+        sys::RTM_CHANGE as u8,
+    ) {
+        Err(Error::DoesNotExist) => {}
+        result => return result,
     }
+
+    mod_route::<A>(destination, gateway, interface, source, sys::RTM_ADD as u8)
 }
 
-pub fn delete_route(
-    destination: IpNet,
-    gateway: IpAddr,
+pub fn delete_route<A: AddressFamily>(
+    destination: A::Net,
+    gateway: A::Addr,
     interface: Option<String>,
 ) -> Result<(), Error> {
-    mod_route(destination, gateway, interface, sys::RTM_DELETE as u8)
+    mod_route::<A>(destination, gateway, interface, None, sys::RTM_DELETE as u8)
 }
 
-fn mod_route(
-    destination: IpNet,
-    gateway: IpAddr,
+fn mod_route<A: AddressFamily>(
+    destination: A::Net,
+    gateway: A::Addr,
     interface: Option<String>,
+    source: Option<A::Addr>,
     cmd: u8,
 ) -> Result<(), Error> {
-    let mut sock = Socket::new(Domain::from(AF_ROUTE), Type::RAW, None)?;
-    let mut msglen = size_of::<rt_msghdr>();
-    match destination {
-        IpNet::V4(_) => {
-            msglen += size_of::<sockaddr_in>() * 2;
-        }
-        IpNet::V6(_) => {
-            msglen += size_of::<sockaddr_in6>() * 2;
-        }
-    };
-    match gateway {
-        IpAddr::V4(_) => {
-            msglen += size_of::<sockaddr_in>();
-        }
-        IpAddr::V6(_) => {
-            msglen += size_of::<sockaddr_in6>();
-        }
-    };
+    let destination: IpNet = destination.into();
 
-    let flags = (sys::RTF_GATEWAY | sys::RTF_STATIC) as i32;
+    // normalize None into :: or 0.0.0.0
+    let source = source.unwrap_or(A::UNSPECIFIED);
+
+    // "no source" is encoded differently depending on the request type:
+    //
+    // RTM_ADD expects the full set of route attributes up front, so a missing
+    // RTA_SRC indicates that there is no source to be set. Attempting to use
+    // RTA_SRC with an empty/unspecified IP is rejected with EINVAL.
+    //
+    // RTM_CHANGE, on the other hand, expects this to be encoded in an RTA_SRC
+    // carrying an empty/unspecified IP address (:: / 0.0.0.0). RTA_SRC is also
+    // necessary for an RTM_CHANGE because it affects the change's semantics.
+    // Without RTA_SRC, Illumos assumes an RTM_CHANGE is attempting to
+    // overwite the route's nexthop to be the IP carried in RTA_GATEWAY. With
+    // RTA_SRC, Illumos interprets RTA_GATEWAY as an additional selector used to
+    // disambiguate between multiple routes to the same destination (e.g. ECMP).
+    //
+    // See: ip_rts_request_common() in inet/ip/ip_rts.c
+    let encode_src = cmd == sys::RTM_CHANGE as u8 || source != A::UNSPECIFIED;
+
+    let mut sock = Socket::new(Domain::from(AF_ROUTE), Type::RAW, None)?;
+
+    // Every address in the message belongs to family A, so the message is the
+    // header plus one sockaddr per address: destination, gateway, netmask, and
+    // optionally the source.
+    let mut msglen = size_of::<rt_msghdr>() + 3 * A::SOCKADDR_LEN;
+
+    let mut flags = (sys::RTF_GATEWAY | sys::RTF_STATIC) as i32;
     let mut addrs = (RTA_DST | RTA_GATEWAY | RTA_NETMASK) as i32;
     if interface.is_some() {
         addrs |= sys::RTA_IFP as i32;
         msglen += size_of::<sockaddr_dl>();
+    }
+    if encode_src {
+        flags |= sys::RTF_SETSRC as i32;
+        addrs |= sys::RTA_SRC as i32;
+        msglen += A::SOCKADDR_LEN;
     }
 
     let req = rt_msghdr {
@@ -654,14 +690,23 @@ fn mod_route(
     });
 
     serialize_addr(&mut buf, destination.addr());
-    serialize_addr(&mut buf, gateway);
+    serialize_addr(&mut buf, gateway.into());
     serialize_addr(&mut buf, destination.mask_addr());
 
     if let Some(ifp) = interface {
         serialize_dladdr(&mut buf, &ifp, destination.addr())?;
     }
 
-    let n = sock.write(&buf)?;
+    if encode_src {
+        serialize_addr(&mut buf, source.into());
+    }
+
+    let n = sock.write(&buf).map_err(|e| match e.raw_os_error() {
+        Some(libc::EEXIST) => Error::Exists,
+        Some(libc::ESRCH) => Error::DoesNotExist,
+        _ => Error::IoError(e),
+    })?;
+
     if n < buf.len() {
         return Err(Error::SystemError(format!(
             "short write: {} < {}",
