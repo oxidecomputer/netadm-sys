@@ -48,9 +48,9 @@ use crate::{
     sys::{
         self, addr_family_t, mib2_ipRouteEntry_t, mib2_ip_t,
         mib2_ipv6IfStatsEntry_t, mib2_ipv6RouteEntry_t, mib_req, opthdr,
-        rt_msghdr, strbuf, Octet_t, T_optmgmt_req, RTA_AUTHOR, RTA_BRD,
-        RTA_DELAY, RTA_DST, RTA_GATEWAY, RTA_GENMASK, RTA_IFA, RTA_IFP,
-        RTA_NETMASK, RTA_SRC,
+        rt_msghdr, strbuf, Octet_t, T_error_ack, T_optmgmt_req, RTA_AUTHOR,
+        RTA_BRD, RTA_DELAY, RTA_DST, RTA_GATEWAY, RTA_GENMASK, RTA_IFA,
+        RTA_IFP, RTA_NETMASK, RTA_SRC,
     },
     IpNet,
 };
@@ -118,7 +118,6 @@ pub struct Route {
     pub dest: IpAddr,
     pub mask: u32,
     pub gw: IpAddr,
-    pub delay: u32,
     pub ifx: Option<String>,
 }
 
@@ -345,13 +344,42 @@ pub fn get_route(
             SocketAddr::V6(s) => u128::from(*s.ip()).leading_ones(),
         },
         gw: gw.ip(),
-        delay: 0,
         ifx,
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteFilter {
+    pub exclude: c_int,
+}
+
+impl RouteFilter {
+    pub const ALL: Self = Self { exclude: 0 };
+
+    fn matches(&self, ire_type: c_int) -> bool {
+        ire_type & self.exclude == 0
+    }
+}
+
+impl Default for RouteFilter {
+    fn default() -> Self {
+        Self {
+            exclude: sys::IRE_BROADCAST
+                | sys::IRE_LOCAL
+                | sys::IRE_IF_CLONE
+                | sys::IRE_MULTICAST
+                | sys::IRE_NOROUTE,
+        }
+    }
+}
+
 pub fn get_routes() -> Result<Vec<Route>, Error> {
-    // Opening /dev/arp gives us a STREAMS interface to IP.
+    get_routes_filtered(RouteFilter::default())
+}
+
+pub fn get_routes_filtered(filter: RouteFilter) -> Result<Vec<Route>, Error> {
+    // Opening /dev/arp gives us a STREAMS interface to IP. /dev/arp is used
+    // instead of /dev/ip because it does not require `net_rawaccess`.
     let f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -408,6 +436,19 @@ pub fn get_routes() -> Result<Vec<Route>, Error> {
             return Err(std::io::Error::last_os_error().into());
         }
         let ack = unsafe { ack.assume_init() };
+        if (ctl.len as usize) >= size_of::<T_error_ack>()
+            && ack.req.PRIM_type == sys::T_ERROR_ACK
+        {
+            let tea = unsafe {
+                std::ptr::read(&ack as *const mib_req as *const T_error_ack)
+            };
+            let errno = if tea.TLI_error == sys::TSYSERR {
+                tea.UNIX_error
+            } else {
+                libc::EPROTO
+            };
+            return Err(std::io::Error::from_raw_os_error(errno).into());
+        }
         if (ctl.len as usize) < size_of::<mib_req>()
             || ack.req.PRIM_type != sys::T_OPTMGMT_ACK
             || ack.req.MGMT_flags != sys::T_SUCCESS
@@ -429,10 +470,23 @@ pub fn get_routes() -> Result<Vec<Route>, Error> {
             buf: data.as_mut_ptr() as *mut c_char,
         };
         let mut flags = 0;
-        if unsafe { sys::getmsg(fd, null_mut(), &mut dbuf, &mut flags) } != 0 {
-            return Err(Error::SystemError("mib: getmsg data".into()));
+        let rc = unsafe { sys::getmsg(fd, null_mut(), &mut dbuf, &mut flags) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error().into());
         }
-        let data = &data[..dbuf.len as usize];
+        if rc != 0 {
+            return Err(Error::SystemError(format!("mib: getmsg data {}", rc)));
+        }
+        let len = match usize::try_from(dbuf.len) {
+            Ok(len) if len <= data.len() => len,
+            _ => {
+                return Err(Error::SystemError(format!(
+                    "mib: data length {}",
+                    dbuf.len
+                )))
+            }
+        };
+        let data = &data[..len];
 
         // Elements of "more data" are either metadata about options (when
         // option name is zero) or the options themselves (when option name is
@@ -441,32 +495,35 @@ pub fn get_routes() -> Result<Vec<Route>, Error> {
         match (ack.opt.level, ack.opt.name) {
             (sys::MIB2_IP, 0) => {
                 v4_size =
-                    unsafe { read_entry::<mib2_ip_t>(data) }.ipRouteEntrySize
+                    unsafe { read_entry::<mib2_ip_t>(data) }?.ipRouteEntrySize
             }
-            (sys::MIB2_IP6, 0) if v6_size == 0 => {
-                v6_size = unsafe { read_entry::<mib2_ipv6IfStatsEntry_t>(data) }
-                    .ipv6RouteEntrySize
+            (sys::MIB2_IP6, 0) => {
+                v6_size =
+                    unsafe { read_entry::<mib2_ipv6IfStatsEntry_t>(data) }?
+                        .ipv6RouteEntrySize
             }
             (sys::MIB2_IP, sys::MIB2_IP_ROUTE) => {
-                for e in entries::<mib2_ipRouteEntry_t>(data, v4_size)? {
+                for e in entries::<mib2_ipRouteEntry_t>(data, v4_size)?
+                    .filter(|e| filter.matches(e.re_ire_type))
+                {
                     result.push(Route {
                         dest: Ipv4Addr::from(e.ipRouteDest.to_ne_bytes())
                             .into(),
                         mask: e.ipRouteMask.count_ones(),
                         gw: Ipv4Addr::from(e.ipRouteNextHop.to_ne_bytes())
                             .into(),
-                        delay: 0,
                         ifx: octet_str(&e.ipRouteIfIndex),
                     });
                 }
             }
             (sys::MIB2_IP6, sys::MIB2_IP6_ROUTE) => {
-                for e in entries::<mib2_ipv6RouteEntry_t>(data, v6_size)? {
+                for e in entries::<mib2_ipv6RouteEntry_t>(data, v6_size)?
+                    .filter(|e| filter.matches(e.re_ire_type))
+                {
                     result.push(Route {
                         dest: Ipv6Addr::from(e.ipv6RouteDest).into(),
                         mask: e.ipv6RoutePfxLength as u32,
                         gw: Ipv6Addr::from(e.ipv6RouteNextHop).into(),
-                        delay: 0,
                         ifx: octet_str(&e.ipv6RouteIfIndex),
                     });
                 }
@@ -479,9 +536,14 @@ pub fn get_routes() -> Result<Vec<Route>, Error> {
 }
 
 // Kersplat some data onto a type.
-unsafe fn read_entry<T: Copy>(data: &[u8]) -> T {
-    assert!(data.len() >= size_of::<T>());
-    std::ptr::read_unaligned(data.as_ptr() as *const T)
+unsafe fn read_entry<T: Copy>(data: &[u8]) -> Result<T, Error> {
+    if data.len() < size_of::<T>() {
+        return Err(Error::SystemError(format!(
+            "mib: short entry {}",
+            data.len()
+        )));
+    }
+    Ok(std::ptr::read_unaligned(data.as_ptr() as *const T))
 }
 
 // Extract a set of entries from a blob of data given a chunk size.
@@ -495,7 +557,7 @@ fn entries<T: Copy>(
     }
     Ok(data
         .chunks_exact(size)
-        .map(|c| unsafe { read_entry::<T>(c) }))
+        .map(|c| unsafe { std::ptr::read_unaligned(c.as_ptr() as *const T) }))
 }
 
 // Get a string from a puddle of octets.
