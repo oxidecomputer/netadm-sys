@@ -1213,3 +1213,152 @@ pub const NDF_ANYCAST_OFF: i32 = 0x8;
 pub const NDF_PROXY_ON: i32 = 0x10;
 pub const NDF_PROXY_OFF: i32 = 0x20;
 pub const NDF_STATIC: i32 = 0x40;
+
+pub const T_SVR4_OPTMGMT_REQ: i32 = 9;
+pub const T_OPTMGMT_ACK: i32 = 22;
+pub const T_ERROR_ACK: i32 = 18;
+pub const TSYSERR: i32 = 8;
+pub const T_SUCCESS: i32 = 0x20;
+pub const T_CURRENT: i32 = 0x80;
+pub const MOREDATA: c_int = 2;
+
+pub const MIB2_IP: u32 = 256 + 4;
+pub const MIB2_IP6: u32 = 256 + 12;
+pub const MIB2_IP_ROUTE: u32 = 21;
+pub const MIB2_IP6_ROUTE: u32 = 23;
+pub const IRE_BROADCAST: c_int = 0x0001;
+pub const IRE_LOCAL: c_int = 0x0004;
+pub const IRE_IF_CLONE: c_int = 0x0400;
+pub const IRE_MULTICAST: c_int = 0x0800;
+pub const IRE_NOROUTE: c_int = 0x1000;
+
+#[repr(C)]
+pub struct strbuf {
+    pub maxlen: c_int,
+    pub len: c_int,
+    pub buf: *mut c_char,
+}
+
+#[repr(C)]
+pub struct T_optmgmt_req {
+    pub PRIM_type: i32,
+    pub OPT_length: i32,
+    pub OPT_offset: i32,
+    pub MGMT_flags: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct T_error_ack {
+    pub PRIM_type: i32,
+    pub ERROR_prim: i32,
+    pub TLI_error: i32,
+    pub UNIX_error: i32,
+}
+
+#[repr(C)]
+pub struct opthdr {
+    pub level: u32,
+    pub name: u32,
+    pub len: u32,
+}
+
+#[repr(C)]
+pub struct mib_req {
+    pub req: T_optmgmt_req,
+    pub opt: opthdr,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Octet_t {
+    pub o_length: c_int,
+    pub o_bytes: [c_char; 32],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct mib2_ip_t {
+    pub _counters: [i32; 20],
+    pub ipRouteEntrySize: c_int,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct mib2_ipv6IfStatsEntry_t {
+    pub ipv6IfIndex: u32,
+    pub ipv6Forwarding: c_int,
+    pub ipv6DefaultHopLimit: c_int,
+    pub ipv6IfStatsEntrySize: c_int,
+    pub ipv6AddrEntrySize: c_int,
+    pub ipv6RouteEntrySize: c_int,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct mib2_ipRouteEntry_t {
+    pub ipRouteDest: u32,
+    pub ipRouteIfIndex: Octet_t,
+    pub ipRouteMetric1: c_int,
+    pub ipRouteMetric2: c_int,
+    pub ipRouteMetric3: c_int,
+    pub ipRouteMetric4: c_int,
+    pub ipRouteNextHop: u32,
+    pub ipRouteType: c_int,
+    pub ipRouteProto: c_int,
+    pub ipRouteAge: c_int,
+    pub ipRouteMask: u32,
+    pub ipRouteMetric5: c_int,
+    pub re_max_frag: u32,
+    pub re_rtt: u32,
+    pub re_ref: u32,
+    pub re_frag_flag: c_int,
+    pub re_src_addr: u32,
+    pub re_ire_type: c_int,
+    pub re_obpkt: u32,
+    pub re_ibpkt: u32,
+    pub re_flags: c_int,
+    pub re_in_ill: Octet_t,
+    pub re_in_src_addr: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct mib2_ipv6RouteEntry_t {
+    pub ipv6RouteDest: [u8; 16],
+    pub ipv6RoutePfxLength: c_int,
+    pub ipv6RouteIndex: c_uint,
+    pub ipv6RouteIfIndex: Octet_t,
+    pub ipv6RouteNextHop: [u8; 16],
+    pub ipv6RouteType: c_int,
+    pub ipv6RouteProtocol: c_int,
+    pub ipv6RoutePolicy: c_uint,
+    pub ipv6RouteAge: c_int,
+    pub ipv6RouteNextHopRDI: c_uint,
+    pub ipv6RouteMetric: c_uint,
+    pub ipv6RouteWeight: c_uint,
+    pub re_max_frag: u32,
+    pub re_rtt: u32,
+    pub re_ref: u32,
+    pub re_frag_flag: c_int,
+    pub re_src_addr: [u8; 16],
+    pub re_ire_type: c_int,
+    pub re_obpkt: u32,
+    pub re_ibpkt: u32,
+    pub re_flags: c_int,
+}
+
+extern "C" {
+    pub fn putmsg(
+        fd: c_int,
+        ctlptr: *const strbuf,
+        dataptr: *const strbuf,
+        flags: c_int,
+    ) -> c_int;
+    pub fn getmsg(
+        fd: c_int,
+        ctlptr: *mut strbuf,
+        dataptr: *mut strbuf,
+        flagsp: *mut c_int,
+    ) -> c_int;
+}

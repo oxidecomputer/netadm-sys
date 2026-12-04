@@ -282,6 +282,10 @@ struct ShowRoutes {
     /// Show only IPv4 routes
     #[clap(short = '4')]
     v4_only: bool,
+
+    /// Show all routes, including local, broadcast and multicast
+    #[clap(short = 'a')]
+    all: bool,
 }
 
 #[derive(Parser)]
@@ -666,23 +670,26 @@ fn show_a_route(_opts: &Opts, _s: &Show, sr: &ShowRoute) -> Result<()> {
 }
 
 fn show_routes(_opts: &Opts, _s: &Show, sr: &ShowRoutes) -> Result<()> {
-    let mut routes = route::get_routes()?;
+    let filter = if sr.all {
+        route::RouteFilter::ALL
+    } else {
+        route::RouteFilter::default()
+    };
+    let mut routes = route::get_routes_filtered(filter)?;
 
     let mut tw = TabWriter::new(stdout());
     writeln!(
         &mut tw,
-        "{}\t{}\t{}\t{}",
+        "{}\t{}\t{}",
         "Destination".dimmed(),
         "Gateway".dimmed(),
-        "Delay".dimmed(),
         "Interface".dimmed(),
     )?;
     writeln!(
         &mut tw,
-        "{}\t{}\t{}\t{}",
+        "{}\t{}\t{}",
         "-----------".bright_black(),
         "-------".bright_black(),
-        "-----".bright_black(),
         "---------".bright_black(),
     )?;
 
@@ -746,15 +753,10 @@ fn show_route(
 ) -> Result<()> {
     writeln!(
         tw,
-        "{}/{}\t{}\t{}\t{}",
+        "{}/{}\t{}\t{}",
         color_ip(r.dest),
         r.mask,
         color_ip(r.gw),
-        if r.delay > 0 {
-            r.delay.to_string()
-        } else {
-            "-".dimmed().to_string()
-        },
         if let Some(ifx) = &r.ifx {
             ifx.clone()
         } else {

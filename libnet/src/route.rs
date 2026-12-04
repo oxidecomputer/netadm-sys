@@ -46,13 +46,18 @@
 
 use crate::{
     sys::{
-        self, addr_family_t, rt_msghdr, RTA_AUTHOR, RTA_BRD, RTA_DELAY,
-        RTA_DST, RTA_GATEWAY, RTA_GENMASK, RTA_IFA, RTA_IFP, RTA_NETMASK,
-        RTA_SRC,
+        self, addr_family_t, mib2_ipRouteEntry_t, mib2_ip_t,
+        mib2_ipv6IfStatsEntry_t, mib2_ipv6RouteEntry_t, mib_req, opthdr,
+        rt_msghdr, strbuf, Octet_t, T_error_ack, T_optmgmt_req, RTA_AUTHOR,
+        RTA_BRD, RTA_DELAY, RTA_DST, RTA_GATEWAY, RTA_GENMASK, RTA_IFA,
+        RTA_IFP, RTA_NETMASK, RTA_SRC,
     },
     IpNet,
 };
-use std::mem::size_of;
+use std::mem::{size_of, MaybeUninit};
+use std::os::raw::{c_char, c_int};
+use std::os::unix::io::AsRawFd;
+use std::ptr::{null, null_mut};
 use std::slice::from_raw_parts;
 use std::{
     io::{Read, Write},
@@ -113,7 +118,6 @@ pub struct Route {
     pub dest: IpAddr,
     pub mask: u32,
     pub gw: IpAddr,
-    pub delay: u32,
     pub ifx: Option<String>,
 }
 
@@ -340,77 +344,230 @@ pub fn get_route(
             SocketAddr::V6(s) => u128::from(*s.ip()).leading_ones(),
         },
         gw: gw.ip(),
-        delay: 0,
         ifx,
     })
 }
 
-pub fn get_routes() -> Result<Vec<Route>, Error> {
-    let mut sock = Socket::new(Domain::from(AF_ROUTE), Type::RAW, None)?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteFilter {
+    pub exclude: c_int,
+}
 
-    let req = rt_msghdr {
-        addrs: (RTA_DST | RTA_GATEWAY | RTA_NETMASK | RTA_DELAY | RTA_IFP)
-            as i32,
-        ..Default::default()
+impl RouteFilter {
+    pub const ALL: Self = Self { exclude: 0 };
+
+    fn matches(&self, ire_type: c_int) -> bool {
+        ire_type & self.exclude == 0
+    }
+}
+
+impl Default for RouteFilter {
+    fn default() -> Self {
+        Self {
+            exclude: sys::IRE_BROADCAST
+                | sys::IRE_LOCAL
+                | sys::IRE_IF_CLONE
+                | sys::IRE_MULTICAST
+                | sys::IRE_NOROUTE,
+        }
+    }
+}
+
+pub fn get_routes() -> Result<Vec<Route>, Error> {
+    get_routes_filtered(RouteFilter::default())
+}
+
+pub fn get_routes_filtered(filter: RouteFilter) -> Result<Vec<Route>, Error> {
+    // Opening /dev/arp gives us a STREAMS interface to IP. /dev/arp is used
+    // instead of /dev/ip because it does not require `net_rawaccess`.
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/arp")?;
+    let fd = f.as_raw_fd();
+
+    let req = mib_req {
+        // For whatever reason, asking for MIB tables is carried by a TPI
+        // options management request.
+        req: T_optmgmt_req {
+            PRIM_type: sys::T_SVR4_OPTMGMT_REQ,
+            // Just need one options header
+            OPT_length: size_of::<opthdr>() as i32,
+            // Options header comes directly after the request
+            OPT_offset: size_of::<T_optmgmt_req>() as i32,
+            // Ask for the current "option" value
+            MGMT_flags: sys::T_CURRENT,
+        },
+        opt: opthdr {
+            // Signal that this is a MIB request.
+            level: sys::MIB2_IP,
+            name: 0,
+            len: 0,
+        },
     };
-    let req_data = unsafe {
-        std::slice::from_raw_parts(
-            (&req as *const rt_msghdr) as *const u8,
-            std::mem::size_of::<rt_msghdr>(),
-        )
+    // Package up the request in a streams buffer and send it.
+    let ctl = strbuf {
+        maxlen: 0,
+        len: size_of::<mib_req>() as i32,
+        buf: &req as *const mib_req as *mut c_char,
     };
-    let n = sock.write(req_data)?;
-    if n < std::mem::size_of::<rt_msghdr>() {
-        return Err(Error::SystemError(format!(
-            "get routes: short write: {} < {}",
-            n,
-            std::mem::size_of::<rt_msghdr>(),
-        )));
+    if unsafe { sys::putmsg(fd, &ctl, null(), 0) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
 
-    let mut buf: [u8; 10240] = [0; 10240];
-    let n = sock.read(&mut buf)?;
-    let mut buf = &buf[..n];
-
+    // Read the sequence of messages that comprise the response.
     let mut result = Vec::new();
+    let mut v4_size = 0;
+    let mut v6_size = 0;
     loop {
-        if buf.len() < std::mem::size_of::<rt_msghdr>() {
+        // Read back the first part of a response. It should just be telling us
+        // that there is "more data", how much "more" means, and what table
+        // "more" contains. Or if there is nothing left to read the option
+        // length on the ack will be zero.
+        let mut ack = MaybeUninit::<mib_req>::zeroed();
+        let mut ctl = strbuf {
+            maxlen: size_of::<mib_req>() as i32,
+            len: 0,
+            buf: ack.as_mut_ptr() as *mut c_char,
+        };
+        let mut flags = 0;
+        let rc = unsafe { sys::getmsg(fd, &mut ctl, null_mut(), &mut flags) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let ack = unsafe { ack.assume_init() };
+        if (ctl.len as usize) >= size_of::<T_error_ack>()
+            && ack.req.PRIM_type == sys::T_ERROR_ACK
+        {
+            let tea = unsafe {
+                std::ptr::read(&ack as *const mib_req as *const T_error_ack)
+            };
+            let errno = if tea.TLI_error == sys::TSYSERR {
+                tea.UNIX_error
+            } else {
+                libc::EPROTO
+            };
+            return Err(std::io::Error::from_raw_os_error(errno).into());
+        }
+        if (ctl.len as usize) < size_of::<mib_req>()
+            || ack.req.PRIM_type != sys::T_OPTMGMT_ACK
+            || ack.req.MGMT_flags != sys::T_SUCCESS
+        {
+            return Err(Error::SystemError("mib: unexpected reply".into()));
+        }
+        if rc == 0 && ack.opt.len == 0 {
             break;
         }
-        let (msg, b) = unsafe { read_msg(buf) };
-        buf = b;
-        let dest = match msg.dst {
-            Some(d) => d.ip(),
-            None => continue,
-        };
-        let mask = match msg.mask {
-            Some(m) => match m {
-                SocketAddr::V4(s) => u32::from(*s.ip()).leading_ones(),
-                SocketAddr::V6(s) => u128::from(*s.ip()).leading_ones(),
-            },
-            None => continue,
-        };
-        let gw = match msg.gw {
-            Some(d) => d.ip(),
-            None => continue,
-        };
-        let delay = msg.delay.unwrap_or(0);
-        let ifx = match msg.ifp {
-            Some(ifp) => Some(ifp.name.clone()),
-            None => None,
-        };
+        if rc != sys::MOREDATA {
+            return Err(Error::SystemError(format!("mib: getmsg {}", rc)));
+        }
 
-        let r = Route {
-            dest,
-            mask,
-            gw,
-            delay,
-            ifx,
+        // Now read that "more data"
+        let mut data = vec![0u8; ack.opt.len as usize];
+        let mut dbuf = strbuf {
+            maxlen: data.len() as i32,
+            len: 0,
+            buf: data.as_mut_ptr() as *mut c_char,
         };
-        result.push(r);
+        let mut flags = 0;
+        let rc = unsafe { sys::getmsg(fd, null_mut(), &mut dbuf, &mut flags) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if rc != 0 {
+            return Err(Error::SystemError(format!("mib: getmsg data {}", rc)));
+        }
+        let len = match usize::try_from(dbuf.len) {
+            Ok(len) if len <= data.len() => len,
+            _ => {
+                return Err(Error::SystemError(format!(
+                    "mib: data length {}",
+                    dbuf.len
+                )))
+            }
+        };
+        let data = &data[..len];
+
+        // Elements of "more data" are either metadata about options (when
+        // option name is zero) or the options themselves (when option name is
+        // nonzero). Capture data from the two cases we care about, metadata
+        // that gives us size info for routes and actual route data.
+        match (ack.opt.level, ack.opt.name) {
+            (sys::MIB2_IP, 0) => {
+                v4_size =
+                    unsafe { read_entry::<mib2_ip_t>(data) }?.ipRouteEntrySize
+            }
+            (sys::MIB2_IP6, 0) => {
+                v6_size =
+                    unsafe { read_entry::<mib2_ipv6IfStatsEntry_t>(data) }?
+                        .ipv6RouteEntrySize
+            }
+            (sys::MIB2_IP, sys::MIB2_IP_ROUTE) => {
+                for e in entries::<mib2_ipRouteEntry_t>(data, v4_size)?
+                    .filter(|e| filter.matches(e.re_ire_type))
+                {
+                    result.push(Route {
+                        dest: Ipv4Addr::from(e.ipRouteDest.to_ne_bytes())
+                            .into(),
+                        mask: e.ipRouteMask.count_ones(),
+                        gw: Ipv4Addr::from(e.ipRouteNextHop.to_ne_bytes())
+                            .into(),
+                        ifx: octet_str(&e.ipRouteIfIndex),
+                    });
+                }
+            }
+            (sys::MIB2_IP6, sys::MIB2_IP6_ROUTE) => {
+                for e in entries::<mib2_ipv6RouteEntry_t>(data, v6_size)?
+                    .filter(|e| filter.matches(e.re_ire_type))
+                {
+                    result.push(Route {
+                        dest: Ipv6Addr::from(e.ipv6RouteDest).into(),
+                        mask: e.ipv6RoutePfxLength as u32,
+                        gw: Ipv6Addr::from(e.ipv6RouteNextHop).into(),
+                        ifx: octet_str(&e.ipv6RouteIfIndex),
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 
     Ok(result)
+}
+
+// Kersplat some data onto a type.
+unsafe fn read_entry<T: Copy>(data: &[u8]) -> Result<T, Error> {
+    if data.len() < size_of::<T>() {
+        return Err(Error::SystemError(format!(
+            "mib: short entry {}",
+            data.len()
+        )));
+    }
+    Ok(std::ptr::read_unaligned(data.as_ptr() as *const T))
+}
+
+// Extract a set of entries from a blob of data given a chunk size.
+fn entries<T: Copy>(
+    data: &[u8],
+    size: c_int,
+) -> Result<impl Iterator<Item = T> + '_, Error> {
+    let size = size as usize;
+    if size < size_of::<T>() {
+        return Err(Error::SystemError(format!("mib: entry size {}", size)));
+    }
+    Ok(data
+        .chunks_exact(size)
+        .map(|c| unsafe { std::ptr::read_unaligned(c.as_ptr() as *const T) }))
+}
+
+// Get a string from a puddle of octets.
+fn octet_str(o: &Octet_t) -> Option<String> {
+    let len = (o.o_length as usize).min(o.o_bytes.len());
+    if len == 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = o.o_bytes[..len].iter().map(|&b| b as u8).collect();
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub fn add_route(
