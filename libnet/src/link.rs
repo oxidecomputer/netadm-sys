@@ -549,6 +549,35 @@ pub struct DlmgmtDoorCreateId {
     pub flags: u32,
 }
 
+/// Transient link flag for links in non-global zones. Link's lifetime is tied
+/// to zone lifetime.
+const DLMGMT_TRANSIENT: u32 = 0x4;
+
+extern "C" {
+    fn getzoneid() -> libc::zoneid_t;
+}
+
+const GLOBAL_ZONEID: libc::zoneid_t = 0;
+
+/// The flags to pass dlmgmtd when creating a link.
+fn create_flags(
+    flags: LinkFlags,
+    zoneid: libc::zoneid_t,
+) -> Result<u32, Error> {
+    if zoneid == GLOBAL_ZONEID {
+        return Ok(flags as u32);
+    }
+    // Non-global zone links cannot be persistent.
+    if (flags as u32 & LinkFlags::Persistent as u32) != 0 {
+        return Err(Error::BadArgument(
+            "links created in a non-global zone cannot be persistent"
+                .to_string(),
+        ));
+    }
+    // Ensure links in non-global zones are marked as transient.
+    Ok(flags as u32 | DLMGMT_TRANSIENT)
+}
+
 fn dlmgmt_door_fd() -> Result<File, Error> {
     File::open("/etc/svc/volatile/dladm/dlmgmt_door").map_err(Error::Io)
 }
@@ -577,7 +606,7 @@ pub fn create_link_id(
         class: class as u32,
         media: crate::sys::DL_ETHER,
         prefix: Bool::False,
-        flags: flags as u32,
+        flags: create_flags(flags, unsafe { getzoneid() })?,
     };
 
     let response: DlmgmtLinkRetval = door_call(f.as_raw_fd(), request);
@@ -616,4 +645,30 @@ pub fn delete_link_id(id: u32, flags: LinkFlags) -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_flags_in_global_zone_pass_through() {
+        for f in [
+            LinkFlags::Active,
+            LinkFlags::Persistent,
+            LinkFlags::ActivePersistent,
+        ] {
+            assert_eq!(create_flags(f, GLOBAL_ZONEID).unwrap(), f as u32);
+        }
+    }
+
+    #[test]
+    fn create_flags_in_a_zone_are_transient() {
+        assert_eq!(
+            create_flags(LinkFlags::Active, 5).unwrap(),
+            LinkFlags::Active as u32 | DLMGMT_TRANSIENT
+        );
+        assert!(create_flags(LinkFlags::Persistent, 5).is_err());
+        assert!(create_flags(LinkFlags::ActivePersistent, 5).is_err());
+    }
 }
